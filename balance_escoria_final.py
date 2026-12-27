@@ -1,247 +1,22 @@
+import base64
+import io
+
 import flet as ft
-import numpy as np
-import pandas as pd
-import math
-from dataclasses import dataclass
-from typing import Dict, Sequence, List, Optional
-from scipy.optimize import minimize
-from scipy.interpolate import LinearNDInterpolator
 import matplotlib
+import numpy as np
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import io
-import base64
-import os
-import sys
 
-# =============================================================================
-# 0. UTILIDADES Y GESTIÓN DE RUTAS (PARA EXE)
-# =============================================================================
-
-
-def resource_path(relative_path):
-    """Obtiene la ruta absoluta al recurso, funciona para dev y para PyInstaller"""
-    try:
-        # PyInstaller crea una carpeta temporal en _MEIPASS
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
-
-    return os.path.join(base_path, relative_path)
-
-
-def safe_float(val):
-    try:
-        if not val:
-            return 0.0
-        return float(val)
-    except:
-        return 0.0
-
-
-# =============================================================================
-# 1. MODELO DE VISCOSIDAD DE URBAIN
-# =============================================================================
-
-A_ALL = np.array([13.2, 30.5, -40.4, 60.8], dtype=float)
-B_MG = np.array([15.9, -54.1, 138.0, -99.8], dtype=float)
-B_CA = np.array([41.5, -117.2, 232.1, -156.4], dtype=float)
-B_MN = np.array([20.0, 26.0, -110.3, 64.3], dtype=float)
-C_MG = np.array([-18.6, 33.0, -112.0, 97.6], dtype=float)
-C_CA = np.array([-45.0, 130.0, -298.6, 213.6], dtype=float)
-C_MN = np.array([-25.6, -56.0, 186.2, -104.6], dtype=float)
-
-MW: Dict[str, float] = {
-    "SiO2": 60.0843,
-    "Al2O3": 101.961,
-    "CaO": 56.077,
-    "MgO": 40.304,
-    "FeO": 71.844,
-    "Fe2O3": 159.688,
-    "MnO": 70.937,
-    "TiO2": 79.866,
-    "Na2O": 61.979,
-    "K2O": 94.196,
-    "H2O": 18.01528,
-    "P2O5": 141.943,
-    "CaF2": 78.07,
-    "O": 16.00,
-    "Al": 53.96,
-    "Si": 28.09,
-    "Mn": 54.94,
-    "S": 32.06,
-    "P": 30.97,
-}
-
-ORDER = [
-    "SiO2",
-    "Al2O3",
-    "CaO",
-    "MgO",
-    "FeO",
-    "Fe2O3",
-    "MnO",
-    "TiO2",
-    "Na2O",
-    "K2O",
-    "H2O",
-    "P2O5",
-]
-
-
-@dataclass(frozen=True)
-class UrbainResult:
-    wt_norm: Dict[str, float]
-    X: Dict[str, float]
-    XG: float
-    XA: float
-    XM: float
-    X_ratio: float
-    alpha: float
-    B_each: Dict[str, float]
-    B_mean: float
-    T_C: np.ndarray
-    T_K: np.ndarray
-    mu_Pa_s: np.ndarray
-
-
-def normalize_wt_percent(wt: Dict[str, float]) -> Dict[str, float]:
-    s = sum(wt.get(ox, 0.0) for ox in ORDER)
-    if s <= 0:
-        return {ox: 0.0 for ox in ORDER}
-    return {ox: 100.0 * wt.get(ox, 0.0) / s for ox in ORDER}
-
-
-def wt_to_mole_fractions(wt_norm: Dict[str, float]) -> Dict[str, float]:
-    n = np.array([wt_norm[ox] / MW[ox] for ox in ORDER], dtype=float)
-    nt = float(n.sum())
-    if nt <= 0:
-        return {ox: 0.0 for ox in ORDER}
-    Xvec = n / nt
-    return {ox: float(Xvec[i]) for i, ox in enumerate(ORDER)}
-
-
-def calc_B_from_coeff(a, b, c, alpha, XG) -> float:
-    Bi = a + b * alpha + c * (alpha**2)
-    B0, B1, B2, B3 = (float(Bi[0]), float(Bi[1]), float(Bi[2]), float(Bi[3]))
-    return B0 + B1 * XG + B2 * (XG**2) + B3 * (XG**3)
-
-
-def urbain_modified(
-    wt_in: Dict[str, float], T_C: Sequence[float]
-) -> Optional[UrbainResult]:
-    try:
-        wt_norm = normalize_wt_percent(wt_in)
-        X = wt_to_mole_fractions(wt_norm)
-        XG = X["SiO2"] + X["P2O5"]
-        XA = X["Al2O3"] + X["Fe2O3"]
-        XM = sum(X[ox] for ox in ["CaO", "MgO", "MnO", "Na2O", "K2O", "FeO", "TiO2"])
-        denom = XA + XM
-        if denom <= 0:
-            return None
-        X_ratio = XG / (XG + XA + XM)
-        alpha = XM / (XA + XM)
-        B_each = {}
-        if wt_in.get("MgO", 0.0) > 0:
-            B_each["B_Mg"] = calc_B_from_coeff(A_ALL, B_MG, C_MG, alpha, XG)
-        if wt_in.get("CaO", 0.0) > 0:
-            B_each["B_Ca"] = calc_B_from_coeff(A_ALL, B_CA, C_CA, alpha, XG)
-        if wt_in.get("MnO", 0.0) > 0:
-            B_each["B_Mn"] = calc_B_from_coeff(A_ALL, B_MN, C_MN, alpha, XG)
-        if not B_each:
-            return None
-        B_mean = float(np.mean(list(B_each.values())))
-        T_C_arr = np.array(T_C, dtype=float).reshape(-1)
-        T_K_arr = T_C_arr + 273.15
-        A = math.exp(-(0.29 * B_mean + 11.57))
-        mu_Pa_s = A * T_K_arr * np.exp(1000.0 * B_mean / T_K_arr)
-        return UrbainResult(
-            wt_norm,
-            X,
-            float(XG),
-            float(XA),
-            float(XM),
-            float(X_ratio),
-            float(alpha),
-            B_each,
-            B_mean,
-            T_C_arr,
-            T_K_arr,
-            mu_Pa_s,
-        )
-    except Exception:
-        return None
-
-
-# =============================================================================
-# 2. MODELO DE FASES (CSV)
-# =============================================================================
-
-
-class SlagPhaseModel:
-    def __init__(self):
-        self.models = {}
-        self.load_models()
-
-    def load_models(self):
-        # Load Base Model (No CaF2)
-        self.models["base"] = self._load_from_csv(
-            resource_path("liquid_ratio_cleaned.csv"), "Base"
-        )
-        # Load Fluidized Model (5% CaF2)
-        self.models["caf2"] = self._load_from_csv(
-            resource_path("liquid_ratio_cleaned_5CaF2.csv"), "5% CaF2"
-        )
-
-    def _load_from_csv(self, path, name):
-        try:
-            df = pd.read_csv(path)
-            df.columns = [c.strip() for c in df.columns]
-            col_al = next((c for c in df.columns if "Alumina" in c), None)
-            col_si = next((c for c in df.columns if "Silica" in c), None)
-            col_liq = next((c for c in df.columns if "Liquid" in c), None)
-
-            if col_al and col_si and col_liq:
-                points = df[[col_al, col_si]].values
-                values = df[col_liq].values
-                # Create interpolator
-                model = LinearNDInterpolator(points, values)
-                return {
-                    "name": name,
-                    "df": df[[col_al, col_si, col_liq]].copy(),
-                    "model": model,
-                    "valid": True,
-                }
-        except Exception as e:
-            print(f"Error loading model {name} from {path}: {e}")
-
-        return {"name": name, "df": None, "model": None, "valid": False}
-
-    def get_model(self, strategy="economy"):
-        # Returns: (model, dataframe, ternary_max, system_name)
-        # Strategy: "economy" -> Base Model
-        # Strategy: "fluidized" -> CaF2 Model
-
-        if strategy == "fluidized" and self.models.get("caf2", {}).get("valid"):
-            data = self.models["caf2"]
-            return data["model"], data["df"], 85.0, "Sistema 5% CaF2"
-
-        # Default to base (Economy)
-        data = self.models.get("base", {})
-        if data.get("valid"):
-            return data["model"], data["df"], 90.0, "Sistema Base"
-
-        return None, None, 90.0, "Sin Datos"
-
-    def predict_liquid(self, alumina, silica, model):
-        if model is None:
-            return 0.0
-        val = model(alumina, silica)
-        if np.isnan(val):
-            return 0.0
-        return float(val) * 100.0
-
+from motor_escoria import (
+    OXIDES,
+    SlagPhaseModel,
+    desoxidacion,
+    optimizar_exacto,
+    optimizar_restricciones,
+    parse_num,
+    urbain_modified,
+)
 
 # =============================================================================
 # 3. INTERFAZ GRÁFICA FINAL
@@ -249,12 +24,10 @@ class SlagPhaseModel:
 
 
 def main(page: ft.Page):
-    page.title = "Optimizador de Escorias v2.1"
+    page.title = "Optimizador de Escorias v2.2"
     page.theme_mode = ft.ThemeMode.DARK
-    page.window_width = 1350
-    page.window_height = 900
-    page.padding = 10
-
+    page.window.width = 1350
+    page.window.height = 900
     page.padding = 10
 
     phase_model = SlagPhaseModel()
@@ -272,7 +45,7 @@ def main(page: ft.Page):
         value="100",
         width=120,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_O_ppm = ft.TextField(
@@ -280,7 +53,7 @@ def main(page: ft.Page):
         value="450",
         width=120,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_Al_add = ft.TextField(
@@ -288,7 +61,7 @@ def main(page: ft.Page):
         value="30",
         width=100,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_FeSi_add = ft.TextField(
@@ -296,7 +69,7 @@ def main(page: ft.Page):
         value="50",
         width=90,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_FeSi_grade = ft.TextField(
@@ -304,7 +77,7 @@ def main(page: ft.Page):
         value="75",
         width=60,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
 
@@ -313,7 +86,7 @@ def main(page: ft.Page):
         value="100",
         width=90,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_FeMn_grade = ft.TextField(
@@ -321,7 +94,7 @@ def main(page: ft.Page):
         value="80",
         width=60,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
 
@@ -332,7 +105,7 @@ def main(page: ft.Page):
         width=120,
         tooltip="Fracción de FeO/MnO del carry-over que reacciona",
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_fcap = ft.TextField(
@@ -341,7 +114,7 @@ def main(page: ft.Page):
         width=100,
         tooltip="Fracción de inclusiones atrapadas en escoria",
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
 
@@ -350,10 +123,10 @@ def main(page: ft.Page):
         value="500",
         width=140,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
-    oxides = ["FeO", "CaO", "MgO", "SiO2", "Al2O3", "MnO", "CaF2"]
+    oxides = OXIDES
     carry_defaults = {
         "FeO": 15,
         "CaO": 35,
@@ -370,7 +143,7 @@ def main(page: ft.Page):
             width=70,
             text_size=12,
             filled=False,
-            border_color=ft.Colors.WHITE38,
+            border_color="white38",
             on_blur=sanitize_input,
         )
         for ox in oxides
@@ -381,7 +154,7 @@ def main(page: ft.Page):
         value="2.0",
         width=100,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_min_mgo = ft.TextField(
@@ -389,7 +162,7 @@ def main(page: ft.Page):
         value="8.0",
         width=100,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_max_caf2 = ft.TextField(
@@ -397,7 +170,7 @@ def main(page: ft.Page):
         value="5.0",
         width=100,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_temp = ft.TextField(
@@ -405,7 +178,7 @@ def main(page: ft.Page):
         value="1600",
         width=100,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_min_mass = ft.TextField(
@@ -413,7 +186,7 @@ def main(page: ft.Page):
         value="1500",
         width=100,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
     txt_min_liquid = ft.TextField(
@@ -421,7 +194,7 @@ def main(page: ft.Page):
         value="60",
         width=100,
         filled=False,
-        border_color=ft.Colors.WHITE38,
+        border_color="white38",
         on_blur=sanitize_input,
     )
 
@@ -465,7 +238,7 @@ def main(page: ft.Page):
     )
 
     def toggle_mode(e):
-        is_exact = e.data == "exact"
+        is_exact = mode_selector.value == "exact"
         col_constraints.visible = not is_exact
         col_targets_exact.visible = is_exact
         col_constraints.update()
@@ -513,7 +286,7 @@ def main(page: ft.Page):
                     ]
                 ),
                 padding=15,
-                border=ft.Border.all(1, ft.Colors.WHITE12),
+                border=ft.Border.all(1, "white12"),
                 border_radius=8,
             ),
             ft.Container(
@@ -527,7 +300,7 @@ def main(page: ft.Page):
                     ]
                 ),
                 padding=15,
-                border=ft.Border.all(1, ft.Colors.WHITE12),
+                border=ft.Border.all(1, "white12"),
                 border_radius=8,
             ),
             ft.Container(
@@ -544,7 +317,7 @@ def main(page: ft.Page):
                     ]
                 ),
                 padding=15,
-                border=ft.Border.all(1, ft.Colors.WHITE12),
+                border=ft.Border.all(1, "white12"),
                 border_radius=8,
             ),
         ],
@@ -567,7 +340,7 @@ def main(page: ft.Page):
                 "text_size": 12,
                 "content_padding": 10,
                 "filled": False,
-                "border_color": ft.Colors.WHITE38,
+                "border_color": "white38",
             }  # ESTILO TRANSPARENTE
 
             default_name = name if name else f"Mat {index+1}"
@@ -621,7 +394,7 @@ def main(page: ft.Page):
 
         def update_total(self, initial=False):
             try:
-                total = sum([float(self.inputs[ox].value or 0) for ox in oxides])
+                total = sum(parse_num(self.inputs[ox].value) for ox in oxides)
                 self.txt_total.value = f"Total: {total:.1f}%"
                 self.txt_total.color = "red" if total > 100.1 else "green"
                 if not initial:
@@ -632,15 +405,17 @@ def main(page: ft.Page):
                     self.txt_total.update()
 
         def get_data(self):
-            try:
-                chem = np.array([float(self.inputs[ox].value) for ox in oxides])
-                return {
-                    "name": self.txt_name.value,
-                    "chem": chem,
-                    "price": float(self.txt_price.value),
-                }
-            except:
-                return None
+            nombre = self.txt_name.value
+            chem = np.array(
+                [parse_num(self.inputs[ox].value, f"{nombre} {ox}") for ox in oxides]
+            )
+            if chem.sum() > 100.5:
+                raise ValueError(f"{nombre} suma {chem.sum():.1f}% (> 100%)")
+            return {
+                "name": nombre,
+                "chem": chem,
+                "price": parse_num(self.txt_price.value, f"{nombre} $/kg"),
+            }
 
     def add_material(e=None, defaults=None, price=0.1, name=None):
         def remove_material(row_instance):
@@ -683,10 +458,10 @@ def main(page: ft.Page):
                 ),
                 ft.Container(
                     content=col_materials,
-                    border=ft.Border.all(1, ft.Colors.WHITE10),
+                    border=ft.Border.all(1, "white10"),
                     border_radius=5,
                     padding=5,
-                    bgcolor=ft.Colors.BLACK12,
+                    bgcolor="black12",
                 ),
                 ft.Row([btn_add], alignment=ft.MainAxisAlignment.END),
             ]
@@ -694,7 +469,7 @@ def main(page: ft.Page):
     )
 
     # --- PESTAÑA 3: RESULTADOS ---
-    txt_status = ft.Text("Esperando...")
+    txt_status = ft.Text("Esperando...", expand=True, text_align="right")
     results_col = ft.Column()
     img_plot = ft.Image(src="", width=500, height=450, fit="contain")
 
@@ -702,314 +477,67 @@ def main(page: ft.Page):
         txt_status.value = "Calculando..."
         page.update()
         try:
-            # 1. PARAMETROS DE ENTRADA
-            M_steel = float(txt_steel_mass.value) * 1000
-            ppm_O = float(txt_O_ppm.value)
-            kg_O_dissolved = M_steel * (ppm_O / 1e6)
+            def num(campo):
+                return parse_num(campo.value, campo.label)
 
-            gamma = float(txt_gamma.value)  # Factor reducción carry-over
-            f_cap = float(txt_fcap.value)  # Factor captura inclusiones
-
-            # Aleaciones disponibles
-            kg_Al = float(txt_Al_add.value)
-            kg_Si = float(txt_FeSi_add.value) * (float(txt_FeSi_grade.value) / 100.0)
-            kg_Mn = float(txt_FeMn_add.value) * (float(txt_FeMn_grade.value) / 100.0)
-            # 2. CÁLCULO OXÍGENO POTENCIAL DEL CARRY-OVER
-            M_carry = float(txt_carry_mass.value)
-            # Vector Carry Inicial [FeO, CaO, MgO, SiO2, Al2O3, MnO, CaF2]
-            vec_carry_initial = (
-                np.array([float(inputs_carry[ox].value) for ox in oxides])
-                * M_carry
-                / 100.0
+            # 1. Carry-over y desoxidación
+            pct_carry = np.array([num(inputs_carry[ox]) for ox in oxides])
+            if pct_carry.sum() > 100.5:
+                raise ValueError(f"El carry-over suma {pct_carry.sum():.1f}% (> 100%)")
+            vec_carry = pct_carry * num(txt_carry_mass) / 100.0
+            gamma, f_cap = num(txt_gamma), num(txt_fcap)
+            if gamma > 1 or f_cap > 1:
+                raise ValueError("Gamma y Efic. Captura van de 0 a 1")
+            vec_deox = desoxidacion(
+                kg_acero=num(txt_steel_mass) * 1000,
+                ppm_O=num(txt_O_ppm),
+                carry_kg=vec_carry,
+                kg_Al=num(txt_Al_add),
+                kg_Si=num(txt_FeSi_add) * num(txt_FeSi_grade) / 100.0,
+                kg_Mn=num(txt_FeMn_add) * num(txt_FeMn_grade) / 100.0,
+                gamma=gamma,
+                f_cap=f_cap,
             )
-
-            # Oxígeno en FeO (MW O / MW FeO = 16/71.84 = 0.2227)
-            O_from_FeO = vec_carry_initial[0] * (MW["O"] / MW["FeO"])
-            # Oxígeno en MnO (MW O / MW MnO = 16/70.94 = 0.2255)
-            O_from_MnO = vec_carry_initial[5] * (MW["O"] / MW["MnO"])
-
-            O_reducible_carry = (O_from_FeO + O_from_MnO) * gamma
-
-            # 3. LÓGICA DE DESOXIDACIÓN (Priority: Al > Si > Mn)
-            O_total_demand = kg_O_dissolved + O_reducible_carry
-            O_rem = O_total_demand
-            # -- Paso A: Aluminio --
-            # Capacidad Al: 2Al + 3O -> Al2O3. (54 Al comen 48 O). Ratio 0.888
-            cap_O_Al = kg_Al * (48.0 / 53.96)
-            O_consumed_Al = min(O_rem, cap_O_Al)
-            gen_Al2O3 = O_consumed_Al * (101.96 / 48.0)
-            O_rem -= O_consumed_Al
-
-            # -- Paso B: Silicio --
-            cap_O_Si = kg_Si * (32.0 / 28.09)
-            O_consumed_Si = 0.0
-            gen_SiO2 = 0.0
-            if O_rem > 0:
-                O_consumed_Si = min(O_rem, cap_O_Si)
-                gen_SiO2 = O_consumed_Si * (60.08 / 32.0)
-                O_rem -= O_consumed_Si
-
-            # -- Paso C: Manganeso --
-            cap_O_Mn = kg_Mn * (16.0 / 54.94)
-            O_consumed_Mn = 0.0
-            gen_MnO = 0.0
-            if O_rem > 0:
-                O_consumed_Mn = min(O_rem, cap_O_Mn)
-                gen_MnO = O_consumed_Mn * (70.94 / 16.0)
-
-            # 2. Balance Setup (Strict Immutability)
-            m_carry = float(txt_carry_mass.value)
-
-            # 4. BALANCE DE MASA DE LA REACCIÓN
-            # ¿Cuánto O vino del Slag vs Acero?
-            O_consumed_total = O_consumed_Al + O_consumed_Si + O_consumed_Mn
-            O_taken_from_slag = max(0.0, O_consumed_total - kg_O_dissolved)
-
-            # Repartimos la "pérdida" de O proporcionalmente entre FeO y MnO disponibles
-            ratio_red = 0.0
-            if O_reducible_carry > 0:
-                ratio_red = O_taken_from_slag / O_reducible_carry
-
-            mass_FeO_lost = (vec_carry_initial[0] * gamma) * ratio_red
-            mass_MnO_lost = (vec_carry_initial[5] * gamma) * ratio_red
-
-            # Vector de cambio por reacción (Deltas)
-            # [FeO, CaO, MgO, SiO2, Al2O3, MnO, CaF2]
-            vec_reaction_delta = np.zeros(7)
-            vec_reaction_delta[0] = -mass_FeO_lost  # Se pierde FeO
-            vec_reaction_delta[5] = -mass_MnO_lost  # Se pierde MnO
-
-            # Sumamos lo generado (aplicando eficiencia de captura)
-            vec_reaction_delta[3] += gen_SiO2 * f_cap  # SiO2
-            vec_reaction_delta[4] += gen_Al2O3 * f_cap  # Al2O3
-            vec_reaction_delta[5] += gen_MnO * f_cap  # MnO (Neto possible)
-
-            # BASE PARA EL SOLVER (Carry + Reacción)
-            # Use vec_carry_initial instead of creating vec_carry again
-            vec_carry = vec_carry_initial
-            vec_deox = (
-                vec_reaction_delta  # Now contains both generation (+) and reduction (-)
-            )
-
-            # Base for Optimization
             base_optim = vec_carry + vec_deox
-            # Ensure no negatives for solver stability
-            base_optim = np.maximum(base_optim, 0.0)
 
-            # OLD CODE BYPASS
-            if False:
-                vec_deox = np.zeros(7)
-
-            # Base for Optimization (Sum of Carry + Deox)
-            # This is the starting point for the solver, but we keep components separate for display.
-
-            mats = [r.get_data() for r in material_rows if r.get_data()]
+            # 2. Materiales
+            mats = [r.get_data() for r in material_rows]
             if not mats:
                 raise ValueError("Sin materiales")
-
             comps = np.array([m["chem"] for m in mats]).T / 100.0
             costs = np.array([m["price"] for m in mats])
 
-            # Constraints Targets
-            t_b2 = float(txt_target_b2.value)
-            t_mgo = float(txt_min_mgo.value)
-            t_caf2_limit = float(txt_max_caf2.value)
-            t_mass = float(txt_min_mass.value)
-            t_liq = float(txt_min_liquid.value)
-
-            # --- OPTIMIZATION CORE ---
-            # --- OPTIMIZATION CORE ---
-            def run_optimization(min_caf2_constraint, max_caf2_constraint, model_name):
-                # Retrieve the correct phase model for this pass
-                # get_model returns: (model, df_ternary, ternary_max, sys_name)
-                model_active, _, _, _ = phase_model.get_model(model_name)
-
-                # Local Objective Function
-                def f_obj(x):
-                    return np.sum(x * costs) if switch_cost.value else np.sum(x)
-
-                # Local Constraints
-                # Local Constraints
-                def constr(x):
-                    # Current Total Mass = Base + Additions
-                    vec_adds_temp = np.dot(comps, x)
-                    fin = base_optim + vec_adds_temp
-                    tot = np.sum(fin)
-                    if tot == 0:
-                        return [-1] * 6
-
-                    # Calculate Percentages for Liquid Prediction
-                    pct_si = fin[3] / tot * 100
-                    pct_al = fin[4] / tot * 100
-
-                    # Predict Liquid Fraction
-                    current_liq = phase_model.predict_liquid(
-                        pct_al, pct_si, model_active
-                    )
-
-                    return [
-                        (fin[1] / fin[3]) - t_b2,  # B2 >= Target
-                        (fin[2] / tot * 100) - t_mgo,  # MgO >= Target
-                        max_caf2_constraint - (fin[6] / tot * 100),  # CaF2 <= Max Limit
-                        (fin[6] / tot * 100) - min_caf2_constraint,  # CaF2 >= Min Limit
-                        tot - t_mass,  # Mass >= Target
-                        current_liq - t_liq,  # Liquid >= Target
-                    ]
-
-                res_opt = minimize(
-                    f_obj,
-                    np.full(len(mats), 10.0),  # Initial guess
-                    bounds=[(0, None)] * len(mats),
-                    constraints=[
-                        {"type": "ineq", "fun": lambda x: constr(x)[0]},
-                        {"type": "ineq", "fun": lambda x: constr(x)[1]},
-                        {"type": "ineq", "fun": lambda x: constr(x)[2]},
-                        {"type": "ineq", "fun": lambda x: constr(x)[3]},
-                        {"type": "ineq", "fun": lambda x: constr(x)[4]},
-                        {"type": "ineq", "fun": lambda x: constr(x)[5]},
-                    ],
-                    method="SLSQP",
+            # 3. Optimización
+            if mode_selector.value == "exact":
+                sol = optimizar_exacto(
+                    phase_model,
+                    base_optim,
+                    comps,
+                    costs,
+                    [num(inputs_target[ox]) for ox in oxides],
+                    num(txt_min_mass),
+                    switch_cost.value,
                 )
-
-                if not res_opt.success:
-                    return None, None
-
-                # Calculate Results if successful
-                vec_adds_final = np.dot(comps, res_opt.x)
-                final_kg_calc = base_optim + vec_adds_final
-                final_pct_calc = final_kg_calc / np.sum(final_kg_calc) * 100
-                d_fin_calc = {ox: v for ox, v in zip(oxides, final_pct_calc)}
-
-                return res_opt, d_fin_calc
-
-            # --- STRATEGY SELECTION ---
-            mode = mode_selector.value
-
-            if mode == "exact":
-                # --- EXACT TARGET MODE (QUÍMICA) ---
-                strategy_used = "Objetivo Exacto"
-                active_model_name = "economy"  # Default until check CaF2
-
-                # Parse Targets
-                vec_target = np.array([float(inputs_target[ox].value) for ox in oxides])
-
-                def f_obj_exact(x):
-                    vec_adds = np.dot(comps, x)
-                    fin = base_optim + vec_adds
-                    tot = np.sum(fin)
-                    if tot == 0:
-                        return 1e9
-
-                    fin_pct = fin / tot * 100
-                    diff = fin_pct - vec_target
-                    error = np.sum(diff**2)
-
-                    # Small regularization cost?
-                    cost_term = 0.0
-                    if switch_cost.value:
-                        cost_term = np.sum(x * costs) * 1e-4
-
-                    return error + cost_term
-
-                def constr_mass(x):
-                    vec_adds = np.dot(comps, x)
-                    fin = base_optim + vec_adds
-                    tot = np.sum(fin)
-                    return tot - t_mass
-
-                res = minimize(
-                    f_obj_exact,
-                    np.full(len(mats), 10.0),
-                    bounds=[(0, None)] * len(mats),
-                    constraints=[{"type": "ineq", "fun": constr_mass}],
-                    method="SLSQP",
-                )
-
-                if res.success:
-                    vec_adds_final = np.dot(comps, res.x)
-                    final_kg_calc = base_optim + vec_adds_final
-                    final_pct_calc = final_kg_calc / np.sum(final_kg_calc) * 100
-                    d_fin = {ox: v for ox, v in zip(oxides, final_pct_calc)}
-
-                    # Check Deviation
-                    dev_abs = np.mean(np.abs(final_pct_calc - vec_target))
-                    if dev_abs > 0.5:
-                        strategy_used += f" (Dev: {dev_abs:.1f}%)"
-
-                    # Select Model for Plotting
-                    if d_fin["CaF2"] > 2.0:
-                        active_model_name = "fluidized"
-                    else:
-                        active_model_name = "economy"
-
-                    model_active, _, _, _ = phase_model.get_model(active_model_name)
-                    liquid_pct = phase_model.predict_liquid(
-                        d_fin["Al2O3"], d_fin["SiO2"], model_active
-                    )
-                else:
-                    res = None
-                    d_fin = None
-                    liquid_pct = 0.0
-
             else:
-                # --- CONSTRAINTS MODE (Original 2-Pass) ---
-
-                # PASS 1: Economy Mode (Strict CaF2 limit)
-                strategy_used = "Economy (Base)"
-                active_model_name = "economy"
-                limit_pass1 = min(0.5, t_caf2_limit)  # Enforce 0.5% max for economy
-
-                # Try to solve with Economy constraints (including Liquid >= Target)
-                res, d_fin = run_optimization(0.0, limit_pass1, "economy")
-
-                # Check Quality using Base Model
-                model_active, _, _, _ = phase_model.get_model("economy")
-                liquid_pct = 0.0
-                if res is not None:
-                    liquid_pct = phase_model.predict_liquid(
-                        d_fin["Al2O3"], d_fin["SiO2"], model_active
-                    )
-
-                # PASS 2: Fluidized Mode (If Pass 1 failed or slag too viscous)
-                # Condition: (No Solution OR Liquid < Target) AND User permits CaF2 > 0.5
-                # Note: The solver *should* fail if liquid < Target in Pass 1, returning res=None.
-                # But we double check liquid_pct just in case constraint tolerance allowed slightly less.
-                need_fluidizer = res is None or liquid_pct < t_liq
-                can_add_fluorspar = t_caf2_limit > 0.5
-
-                if need_fluidizer and can_add_fluorspar:
-                    # Retry with FORCE MIN 3% CaF2, Max 8%
-                    # This ensures the slag actually has CaF2 to match the diagram
-                    res2, d_fin2 = run_optimization(3.0, 8.0, "fluidized")
-
-                    if res2 is not None:
-                        # Switch to Fluidized Strategy
-                        strategy_used = "Fluidized (Min 3% CaF2)"
-                        active_model_name = "fluidized"
-                        model_active, _, _, _ = phase_model.get_model("fluidized")
-                        liq2 = phase_model.predict_liquid(
-                            d_fin2["Al2O3"], d_fin2["SiO2"], model_active
-                        )
-
-                        # Accept Pass 2 results
-                        res = res2
-                        d_fin = d_fin2
-                        liquid_pct = liq2
-
-            if res is None:
-                raise ValueError("No se encontró solución factible (Infeasible)")
-
-            final_kg = base_optim + np.dot(comps, res.x)  # Total Mass for KPI
-
-            # Get model data for plotting based on final strategy
-            model, df_ternary, ternary_max, sys_name = phase_model.get_model(
-                active_model_name
-            )
-            liq = liquid_pct
+                sol = optimizar_restricciones(
+                    phase_model,
+                    base_optim,
+                    comps,
+                    costs,
+                    b2=num(txt_target_b2),
+                    mgo=num(txt_min_mgo),
+                    caf2_max=num(txt_max_caf2),
+                    masa=num(txt_min_mass),
+                    liq_min=num(txt_min_liquid),
+                    por_costo=switch_cost.value,
+                )
+            d_fin, liq, strategy_used = sol.pct, sol.liquido, sol.estrategia
+            final_kg = base_optim + comps @ sol.x
+            _, df_ternary, ternary_max, sys_name = phase_model.get_model(sol.modelo)
 
             # Propiedades (Urbain)
             visc = 0.0
-            urb = urbain_modified(d_fin, [float(txt_temp.value)])
+            urb = urbain_modified(d_fin, [num(txt_temp)])
             if urb:
                 visc = urb.mu_Pa_s[0]
 
@@ -1029,7 +557,9 @@ def main(page: ft.Page):
                     levels=15,
                     cmap="inferno",
                 )
-                plt.colorbar(label="Fracción Líquida")
+                cbar = plt.colorbar()
+                cbar.set_label("Fracción Líquida", color="white")
+                cbar.ax.tick_params(colors="white")
 
             # Triángulo
             plt.plot([0, 1, 0.5, 0], [0, 0, np.sqrt(3) / 2, 0], "w-")
@@ -1067,6 +597,7 @@ def main(page: ft.Page):
             img_plot.src = (
                 f"data:image/png;base64,{base64.b64encode(buf.read()).decode('utf-8')}"
             )
+            img_plot.visible = True
             img_plot.update()
 
             # Tablas
@@ -1077,7 +608,7 @@ def main(page: ft.Page):
                         ft.DataCell(ft.Text(f"{x:.1f}")),
                     ]
                 )
-                for i, x in enumerate(res.x)
+                for i, x in enumerate(sol.x)
                 if x > 0.1
             ]
             rows_chem = [
@@ -1165,7 +696,7 @@ def main(page: ft.Page):
             ]
 
             # --- UPDATE DETAILED BALANCE (STRICT SEPARATION) ---
-            vec_adds = np.dot(comps, res.x)
+            vec_adds = np.dot(comps, sol.x)
 
             # Recalculate final_kg explicitly to match the columns
             final_kg_breakdown = vec_carry + vec_deox + vec_adds
@@ -1183,20 +714,20 @@ def main(page: ft.Page):
                         [
                             ft.DataCell(ft.Text(ox)),
                             ft.DataCell(
-                                ft.Text(f"{vec_carry[i]:.1f}", color=ft.Colors.GREY_400)
+                                ft.Text(f"{vec_carry[i]:.1f}", color="grey400")
                             ),
                             ft.DataCell(
                                 ft.Text(
                                     f"{vec_deox[i]:.1f}",
                                     color=(
-                                        ft.Colors.BLUE_200
+                                        "blue200"
                                         if vec_deox[i] >= 0
-                                        else ft.Colors.RED_200
+                                        else "red200"
                                     ),
                                 )
                             ),
                             ft.DataCell(
-                                ft.Text(f"{vec_adds[i]:.1f}", color=ft.Colors.GREEN_200)
+                                ft.Text(f"{vec_adds[i]:.1f}", color="green200")
                             ),
                             ft.DataCell(
                                 ft.Text(f"{final_kg_breakdown[i]:.1f}", weight="bold")
@@ -1204,7 +735,7 @@ def main(page: ft.Page):
                             ft.DataCell(
                                 ft.Text(
                                     f"{final_pct_breakdown[i]:.1f}%",
-                                    color=ft.Colors.CYAN_200,
+                                    color="cyan200",
                                 )
                             ),
                         ]
@@ -1217,11 +748,16 @@ def main(page: ft.Page):
             tot_adds = np.sum(vec_adds)
             txt_summary_det.value = f"TOTALES -> Carry: {tot_carry:.0f} kg | Deox: {tot_deox:.0f} kg | Adiciones: {tot_adds:.0f} kg"
 
-            txt_status.value = f"Éxito. Costo: ${sum(res.x*costs):.2f}"
+            txt_status.value = f"Éxito. Costo: ${sum(sol.x*costs):.2f}"
             txt_status.color = "green"
             page.update()
 
         except Exception as ex:
+            # No dejar en pantalla resultados de un cálculo anterior
+            results_col.controls = []
+            img_plot.visible = False
+            dt_detailed.rows = []
+            txt_summary_det.value = "Sin resultados"
             txt_status.value = f"Error: {ex}"
             txt_status.color = "red"
             page.update()
@@ -1248,9 +784,9 @@ def main(page: ft.Page):
             ft.DataColumn(ft.Text("TOTAL (kg)")),
             ft.DataColumn(ft.Text("% Final")),
         ],
-        border=ft.Border.all(1, ft.Colors.WHITE10),
-        vertical_lines=ft.Border.all(1, ft.Colors.WHITE10),
-        heading_row_color=ft.Colors.BLACK45,
+        border=ft.Border.all(1, "white10"),
+        vertical_lines=ft.Border.all(1, "white10"),
+        heading_row_color="black45",
     )
     txt_summary_det = ft.Text("Esperando cálculo...", size=16, weight="bold")
 
@@ -1259,12 +795,12 @@ def main(page: ft.Page):
             ft.Text("Anatomía de la Escoria", size=20, weight="bold"),
             ft.Container(
                 dt_detailed,
-                border=ft.Border.all(1, ft.Colors.WHITE12),
+                border=ft.Border.all(1, "white12"),
                 border_radius=10,
             ),
             ft.Divider(),
             ft.Container(
-                txt_summary_det, bgcolor=ft.Colors.BLACK45, padding=10, border_radius=5
+                txt_summary_det, bgcolor="black45", padding=10, border_radius=5
             ),
         ],
         scroll=ft.ScrollMode.AUTO,
@@ -1281,8 +817,8 @@ def main(page: ft.Page):
             content_detailed,
         ][idx]
         for i, btn in enumerate(tabs_bar.controls):
-            btn.style.bgcolor = ft.Colors.BLUE_900 if i == idx else None
-            btn.style.color = ft.Colors.BLUE_200 if i == idx else ft.Colors.WHITE
+            btn.style.bgcolor = "blue900" if i == idx else None
+            btn.style.color = "blue200" if i == idx else ft.Colors.WHITE
             btn.update()
         body.update()
 
@@ -1313,11 +849,11 @@ def main(page: ft.Page):
     )
 
     # Init Tab 1 Active Style
-    tabs_bar.controls[0].style.bgcolor = ft.Colors.BLUE_900
-    tabs_bar.controls[0].style.color = ft.Colors.BLUE_200
+    tabs_bar.controls[0].style.bgcolor = "blue900"
+    tabs_bar.controls[0].style.color = "blue200"
 
     page.add(ft.Column([tabs_bar, ft.Divider(height=1), body], expand=True))
 
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    ft.run(main)
