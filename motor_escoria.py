@@ -392,6 +392,8 @@ def _diagnostico(nombres, G, h, c):
         r = linprog(c, A_ub=-G[k], b_ub=h[k], bounds=[(0, None)] * G.shape[1])
         if r.status == 0:
             culpables.append(nombre)
+    if len(culpables) == 1 and culpables[0].startswith("CaF2 >="):
+        return f"tus materiales no alcanzan {culpables[0][8:]} de CaF2"
     if culpables:
         return "no se cumple todo a la vez; relaja " + " o ".join(culpables)
     return "varias restricciones son incompatibles con estos materiales"
@@ -406,12 +408,12 @@ def optimizar_restricciones(
     que permite el usuario.
     """
     c = np.asarray(costos, float) if por_costo else np.ones(comps.shape[1])
-    pases = [("economy", "Economy (Base)", 0.0, min(CAF2_MAX_BASE, caf2_max))]
+    pases = [("economy", "Sin fluorita", 0.0, min(CAF2_MAX_BASE, caf2_max))]
     if caf2_max >= CAF2_MIN_FLUID:
         pases.append(
             (
                 "fluidized",
-                f"Fluidized (Min {CAF2_MIN_FLUID:g}% CaF2)",
+                f"Con fluorita (mín {CAF2_MIN_FLUID:g}% CaF2)",
                 CAF2_MIN_FLUID,
                 min(CAF2_MAX_FLUID, caf2_max),
             )
@@ -433,7 +435,7 @@ def optimizar_restricciones(
     if CAF2_MAX_BASE < caf2_max < CAF2_MIN_FLUID:
         motivos.append(
             f"No hay diagrama para CaF2 entre {CAF2_MAX_BASE:g}% y "
-            f"{CAF2_MIN_FLUID:g}%: sube Max %CaF2 a {CAF2_MIN_FLUID:g}% o más"
+            f"{CAF2_MIN_FLUID:g}%: sube % CaF2 máx a {CAF2_MIN_FLUID:g}% o más"
         )
     raise ValueError("Sin solución. " + ". ".join(motivos))
 
@@ -471,9 +473,9 @@ def optimizar_exacto(fases, base, comps, costos, objetivo, masa, por_costo) -> S
 
     pct = composicion(base, comps, x)
     dev = np.abs(np.array([pct[ox] for ox in OXIDES]) - objetivo)
-    estrategia = "Objetivo Exacto"
+    estrategia = "Objetivo exacto"
     if dev.max() > 0.5:
         i = int(dev.argmax())
-        estrategia += f" (Dev media {dev.mean():.1f}%, peor: {OXIDES[i]} {dev[i]:.1f}%)"
+        estrategia += f" (desviación media {dev.mean():.1f}%, peor: {OXIDES[i]} {dev[i]:.1f}%)"
     modelo = "fluidized" if pct["CaF2"] > 2.0 else "economy"
     return Solucion(x, pct, fases.predict_liquid(pct, modelo), modelo, estrategia)

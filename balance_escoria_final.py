@@ -1,3 +1,5 @@
+"""Interfaz gráfica del balance de escoria. El cálculo vive en motor_escoria.py."""
+
 import base64
 import io
 
@@ -18,841 +20,686 @@ from motor_escoria import (
     urbain_modified,
 )
 
-# =============================================================================
-# 3. INTERFAZ GRÁFICA FINAL
-# =============================================================================
+BORDE = "white24"
+TENUE = "white60"
+ACENTO = "blue200"
+FONDO_TARJETA = "white10"
+
+CARRY_INICIAL = {"FeO": 15, "CaO": 35, "MgO": 8, "SiO2": 25, "Al2O3": 10, "MnO": 7}
+MATERIALES_INICIALES = [
+    ("Cal Viva", 0.12, {"CaO": 92}),
+    ("Dolomita", 0.15, {"CaO": 55, "MgO": 35}),
+    ("Espato", 0.25, {"CaF2": 85, "SiO2": 10}),
+]
+
+
+class CampoInvalido(ValueError):
+    """Error de captura que sabe qué campo y qué pestaña hay que corregir."""
+
+    def __init__(self, mensaje, campo, pestaña):
+        super().__init__(mensaje)
+        self.campo = campo
+        self.pestaña = pestaña
+
+
+def graficar_ternario(df, escala, pct) -> str:
+    """Diagrama de fracción líquida con la escoria calculada, como data URI."""
+
+    def xy(si, al):
+        return (si + al / 2) / escala, (np.sqrt(3) / 2) * al / escala
+
+    fig, ax = plt.subplots(figsize=(5.6, 4.6))
+    x, y = xy(df.iloc[:, 1], df.iloc[:, 0])
+    mapa = ax.tricontourf(x, y, df.iloc[:, 2] * 100, levels=15, cmap="inferno")
+    barra = fig.colorbar(mapa, ax=ax, shrink=0.8)
+    barra.set_label("% líquido", color="white")
+    barra.ax.tick_params(colors="white")
+
+    ax.plot([0, 1, 0.5, 0], [0, 0, np.sqrt(3) / 2, 0], "w-")
+    ax.text(-0.02, -0.03, "CaO", color="white", ha="center", va="top")
+    ax.text(1.02, -0.03, "SiO$_2$", color="white", ha="center", va="top")
+    ax.text(0.5, 0.89, "Al$_2$O$_3$", color="white", ha="center", va="bottom")
+
+    suma = pct["CaO"] + pct["SiO2"] + pct["Al2O3"]
+    if suma > 0:
+        k = escala / suma
+        ax.plot(
+            *xy(pct["SiO2"] * k, pct["Al2O3"] * k),
+            "o",
+            color="lime",
+            markeredgecolor="black",
+            markersize=12,
+        )
+    ax.set_aspect("equal")
+    ax.axis("off")
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", transparent=True, dpi=170, bbox_inches="tight")
+    plt.close(fig)
+    return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"
+
+
+def tarjeta(titulo, controles, color=ACENTO, col=None):
+    return ft.Container(
+        content=ft.Column(
+            [ft.Text(titulo, size=15, weight="bold", color=color), *controles],
+            spacing=12,
+        ),
+        padding=16,
+        border=ft.Border.all(1, "white12"),
+        border_radius=10,
+        col=col,
+    )
+
+
+def indicador(titulo, valor, nota="", color="white"):
+    return ft.Container(
+        ft.Column(
+            [
+                ft.Text(titulo, size=12, color=TENUE),
+                ft.Text(valor, size=24, weight="bold", color=color),
+                ft.Text(nota, size=11, color=TENUE),
+            ],
+            spacing=2,
+        ),
+        bgcolor=FONDO_TARJETA,
+        padding=14,
+        border_radius=10,
+        col={"xs": 6, "md": 4, "lg": 2.4},
+    )
 
 
 def main(page: ft.Page):
-    page.title = "Optimizador de Escorias v2.2"
+    page.title = "Balance de Escoria v2.3"
     page.theme_mode = ft.ThemeMode.DARK
     page.window.width = 1350
     page.window.height = 900
-    page.padding = 10
+    page.padding = 16
 
-    phase_model = SlagPhaseModel()
-    material_rows = []
+    fases = SlagPhaseModel()
+    filas_material = []
+    estado = {"calculado": False}
 
-    # --- HELPER: SANITIZE INPUT ---
-    def sanitize_input(e):
+    # --- Captura -------------------------------------------------------------
+    def al_cambiar(e=None):
+        """Actualiza las sumas y avisa si los resultados ya no corresponden."""
+        if e is not None and e.control in marcados:
+            e.control.border_color = BORDE
+            marcados.remove(e.control)
+        actualizar_sumas()
+        if estado["calculado"]:
+            avisar("Cambiaste datos: vuelve a calcular.", "aviso")
+        page.update()
+
+    def al_salir(e):
         if not e.control.value:
             e.control.value = "0"
             e.control.update()
 
-    # --- PESTAÑA 1: PROCESO ---
-    txt_steel_mass = ft.TextField(
-        label="Masa Acero (Ton)",
-        value="100",
-        width=120,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_O_ppm = ft.TextField(
-        label="O disuelto (ppm)",
-        value="450",
-        width=120,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_Al_add = ft.TextField(
-        label="Al (kg)",
-        value="30",
-        width=100,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_FeSi_add = ft.TextField(
-        label="FeSi (kg)",
-        value="50",
-        width=90,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_FeSi_grade = ft.TextField(
-        label="%Si",
-        value="75",
-        width=60,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
+    marcados = []
 
-    txt_FeMn_add = ft.TextField(
-        label="FeMn (kg)",
-        value="100",
-        width=90,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_FeMn_grade = ft.TextField(
-        label="%Mn",
-        value="80",
-        width=60,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-
-    # Parametros de Ajuste (Calibración)
-    txt_gamma = ft.TextField(
-        label="Gamma (Reduc. Carry)",
-        value="0.5",
-        width=120,
-        tooltip="Fracción de FeO/MnO del carry-over que reacciona",
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_fcap = ft.TextField(
-        label="Efic. Captura",
-        value="0.8",
-        width=100,
-        tooltip="Fracción de inclusiones atrapadas en escoria",
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-
-    txt_carry_mass = ft.TextField(
-        label="Masa Carry (kg)",
-        value="500",
-        width=140,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    oxides = OXIDES
-    carry_defaults = {
-        "FeO": 15,
-        "CaO": 35,
-        "MgO": 8,
-        "SiO2": 25,
-        "Al2O3": 10,
-        "MnO": 7,
-        "CaF2": 0,
-    }
-    inputs_carry = {
-        ox: ft.TextField(
-            label=f"%{ox}",
-            value=str(carry_defaults.get(ox, 0)),
-            width=70,
-            text_size=12,
-            filled=False,
-            border_color="white38",
-            on_blur=sanitize_input,
+    def campo(etiqueta, valor, ancho=130, ayuda=None, **extra):
+        return ft.TextField(
+            label=etiqueta,
+            value=str(valor),
+            width=ancho,
+            tooltip=ayuda,
+            text_size=14,
+            border_color=BORDE,
+            on_change=al_cambiar,
+            on_blur=al_salir,
+            on_submit=lambda e: calcular(),
+            **extra,
         )
-        for ox in oxides
-    }
 
-    txt_target_b2 = ft.TextField(
-        label="Min B2",
-        value="2.0",
-        width=100,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
+    def leer(control, pestaña=0, nombre=None):
+        try:
+            return parse_num(control.value, nombre or control.label)
+        except ValueError as ex:
+            raise CampoInvalido(str(ex), control, pestaña) from ex
+
+    def leer_fraccion(control):
+        valor = leer(control)
+        if valor > 1:
+            raise CampoInvalido(f"{control.label} va de 0 a 1", control, 0)
+        return valor
+
+    def sumar(campos):
+        """Suma en %, o None si algún campo no es un número."""
+        try:
+            return sum(parse_num(c.value) for c in campos)
+        except ValueError:
+            return None
+
+    def pintar_suma(texto, campos):
+        total = sumar(campos)
+        texto.value = "Suma: revisa los datos" if total is None else f"Suma: {total:.1f}%"
+        mal = total is None or total > 100.5
+        texto.color = "red300" if mal else TENUE
+
+    # --- Pestaña 1: proceso --------------------------------------------------
+    acero = campo("Acero (t)", 100)
+    ox_disuelto = campo("O disuelto (ppm)", 450, 150)
+    al_kg = campo("Al (kg)", 30)
+    fesi_kg = campo("FeSi (kg)", 50)
+    fesi_ley = campo("% Si", 75, 90)
+    femn_kg = campo("FeMn (kg)", 100)
+    femn_ley = campo("% Mn", 80, 90)
+    gamma = campo(
+        "Gamma (0 a 1)", 0.5, 130, "Fracción del FeO y MnO del carry-over que se reduce"
     )
-    txt_min_mgo = ft.TextField(
-        label="Min %MgO",
-        value="8.0",
-        width=100,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_max_caf2 = ft.TextField(
-        label="Max %CaF2",
-        value="5.0",
-        width=100,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_temp = ft.TextField(
-        label="Temp (°C)",
-        value="1600",
-        width=100,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_min_mass = ft.TextField(
-        label="Min Masa (kg)",
-        value="1500",
-        width=100,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
-    )
-    txt_min_liquid = ft.TextField(
-        label="Min % Líquido",
-        value="60",
-        width=100,
-        filled=False,
-        border_color="white38",
-        on_blur=sanitize_input,
+    captura = campo(
+        "Captura (0 a 1)",
+        0.8,
+        140,
+        "Fracción de los productos de desoxidación que llega a la escoria",
     )
 
-    # --- TARGET MODES ---
-    inputs_target = {
-        ox: ft.TextField(
-            label=f"Target %{ox}",
-            value="0.0",
-            width=80,
-            text_size=12,
-            filled=False,
-            border_color="green200",
-            on_blur=sanitize_input,
-        )
-        for ox in oxides
-    }
+    carry_kg = campo("Masa (kg)", 500)
+    carry = {ox: campo(f"% {ox}", CARRY_INICIAL.get(ox, 0), 92) for ox in OXIDES}
+    suma_carry = ft.Text(size=12)
 
-    # Defaults for targets
-    # (Optional: set defaults if needed, e.g. from carry)
+    min_masa = campo("Masa mín (kg)", 1500)
+    temp = campo("Temp (°C)", 1600, 130, "Solo cambia la viscosidad")
+    min_b2 = campo("B2 mín", 2.0, 130, "%CaO / %SiO2")
+    min_mgo = campo("% MgO mín", 8.0)
+    max_caf2 = campo("% CaF2 máx", 5.0)
+    min_liq = campo("% líquido mín", 60)
+    objetivo = {ox: campo(f"% {ox}", 0, 92) for ox in OXIDES}
+    suma_objetivo = ft.Text(size=12)
 
-    col_constraints = ft.Column(
+    grupo_restricciones = ft.Row([min_b2, min_mgo, max_caf2, min_liq], wrap=True)
+    grupo_objetivo = ft.Column(
+        [ft.Row(list(objetivo.values()), wrap=True), suma_objetivo], visible=False
+    )
+
+    def cambiar_modo(e):
+        exacto = modo.value == "exact"
+        grupo_restricciones.visible = not exacto
+        grupo_objetivo.visible = exacto
+        al_cambiar()
+
+    modo = ft.RadioGroup(
+        content=ft.Row(
+            [
+                ft.Radio(value="constraints", label="Restricciones"),
+                ft.Radio(value="exact", label="Objetivo exacto"),
+            ],
+            wrap=True,
+        ),
+        value="constraints",
+        on_change=cambiar_modo,
+    )
+    por_costo = ft.Switch(
+        label="Minimizar costo (apagado: minimiza kg)", value=False, on_change=al_cambiar
+    )
+
+    def subtitulo(texto):
+        return ft.Text(texto, size=12, color=TENUE)
+
+    columnas = {"xs": 12, "md": 6, "lg": 4}
+    vista_proceso = ft.Column(
         [
+            ft.ResponsiveRow(
+                [
+                    tarjeta(
+                        "Acero y desoxidación",
+                        [
+                            ft.Row([acero, ox_disuelto], wrap=True),
+                            subtitulo("Adiciones (reaccionan en orden Al > Si > Mn)"),
+                            ft.Row([al_kg], wrap=True),
+                            ft.Row([fesi_kg, fesi_ley], wrap=True),
+                            ft.Row([femn_kg, femn_ley], wrap=True),
+                            subtitulo("Calibración"),
+                            ft.Row([gamma, captura], wrap=True),
+                        ],
+                        col=columnas,
+                    ),
+                    tarjeta(
+                        "Escoria de carry-over",
+                        [carry_kg, ft.Row(list(carry.values()), wrap=True), suma_carry],
+                        color="orange200",
+                        col=columnas,
+                    ),
+                    tarjeta(
+                        "Qué escoria quieres",
+                        [
+                            modo,
+                            ft.Row([min_masa, temp], wrap=True),
+                            grupo_restricciones,
+                            grupo_objetivo,
+                            por_costo,
+                        ],
+                        color="green200",
+                        col=columnas,
+                    ),
+                ],
+                spacing=16,
+                run_spacing=16,
+            )
+        ],
+        scroll=ft.ScrollMode.AUTO,
+        expand=True,
+    )
+
+    # --- Pestaña 2: materiales -----------------------------------------------
+    ANCHO_NOMBRE, ANCHO_CELDA, ANCHO_SUMA = 170, 82, 80
+    lista_materiales = ft.Column(spacing=8)
+
+    class FilaMaterial(ft.Container):
+        def __init__(self, nombre, precio, quimica):
+            super().__init__()
+
+            def celda(valor, ancho=ANCHO_CELDA):
+                return ft.TextField(
+                    value=str(valor),
+                    width=ancho,
+                    height=42,
+                    text_size=13,
+                    content_padding=10,
+                    border_color=BORDE,
+                    on_change=al_cambiar,
+                    on_submit=lambda e: calcular(),
+                )
+
+            self.nombre = celda(nombre, ANCHO_NOMBRE)
+            self.precio = celda(precio)
+            self.quimica = {ox: celda(quimica.get(ox, 0)) for ox in OXIDES}
+            for c in [self.precio, *self.quimica.values()]:
+                c.on_blur = al_salir
+            self.suma = ft.Text(size=13, width=ANCHO_SUMA)
+            self.content = ft.Row(
+                [
+                    self.nombre,
+                    self.precio,
+                    *self.quimica.values(),
+                    self.suma,
+                    ft.IconButton(
+                        icon=ft.Icons.DELETE_OUTLINE,
+                        icon_color="red300",
+                        tooltip="Quitar material",
+                        on_click=lambda e: quitar_material(self),
+                    ),
+                ],
+                spacing=8,
+            )
+
+        def pintar(self):
+            total = sumar(self.quimica.values())
+            self.suma.value = "—" if total is None else f"{total:.1f}%"
+            mal = total is None or total > 100.5
+            self.suma.color = "red300" if mal else TENUE
+
+        def datos(self):
+            nombre = self.nombre.value or "Material sin nombre"
+            quimica = np.array(
+                [leer(self.quimica[ox], 1, f"{nombre}, {ox}") for ox in OXIDES]
+            )
+            if quimica.sum() > 100.5:
+                raise CampoInvalido(
+                    f"{nombre} suma {quimica.sum():.1f}% (más de 100%)",
+                    self.quimica[OXIDES[int(quimica.argmax())]],
+                    1,
+                )
+            return nombre, quimica, leer(self.precio, 1, f"{nombre}, $/kg")
+
+    def agregar_material(nombre=None, precio=0.1, quimica=None):
+        fila = FilaMaterial(
+            nombre or f"Material {len(filas_material) + 1}", precio, quimica or {}
+        )
+        filas_material.append(fila)
+        lista_materiales.controls.append(fila)
+
+    def quitar_material(fila):
+        filas_material.remove(fila)
+        lista_materiales.controls.remove(fila)
+        al_cambiar()
+
+    def clic_agregar(e):
+        agregar_material()
+        al_cambiar()
+
+    encabezado = ft.Row(
+        [ft.Text("Material", width=ANCHO_NOMBRE, size=12, color=TENUE)]
+        + [
+            ft.Text(t, width=ANCHO_CELDA, size=12, color=TENUE)
+            for t in ["$/kg"] + [f"% {ox}" for ox in OXIDES]
+        ]
+        + [ft.Text("Suma", width=ANCHO_SUMA, size=12, color=TENUE)],
+        spacing=8,
+    )
+    vista_materiales = ft.Column(
+        [
+            tarjeta(
+                "Materiales disponibles",
+                [
+                    subtitulo(
+                        "El programa elige cuánto usar de cada uno. "
+                        "Si no suman 100%, el resto no se cuenta como escoria."
+                    ),
+                    ft.Row(
+                        [ft.Column([encabezado, lista_materiales])],
+                        scroll=ft.ScrollMode.AUTO,
+                    ),
+                    ft.OutlinedButton(
+                        "Agregar material", icon=ft.Icons.ADD, on_click=clic_agregar
+                    ),
+                ],
+            )
+        ],
+        scroll=ft.ScrollMode.AUTO,
+        expand=True,
+    )
+
+    # --- Pestaña 3: resultados -----------------------------------------------
+    vista_resultados = ft.Column(
+        scroll=ft.ScrollMode.AUTO, expand=True, spacing=16
+    )
+
+    def vaciar_resultados(texto):
+        estado["calculado"] = False
+        vista_resultados.controls = [ft.Text(texto, color=TENUE)]
+
+    def tabla_balance(vec_carry, vec_deox, vec_adic):
+        total = vec_carry + vec_deox + vec_adic
+
+        def fila(nombre, valores, pct, negrita=None):
+            return ft.DataRow(
+                [ft.DataCell(ft.Text(nombre, weight="bold"))]
+                + [
+                    ft.DataCell(
+                        ft.Text(
+                            f"{v:.1f}",
+                            weight=negrita,
+                            color="red200" if v < -0.05 else None,
+                        )
+                    )
+                    for v in valores
+                ]
+                + [ft.DataCell(ft.Text(f"{pct:.1f}", weight="bold", color=ACENTO))]
+            )
+
+        filas = [
+            fila(ox, [v[i] for v in (vec_carry, vec_deox, vec_adic, total)],
+                 total[i] / total.sum() * 100)
+            for i, ox in enumerate(OXIDES)
+        ]
+        filas.append(
+            fila(
+                "Total",
+                [v.sum() for v in (vec_carry, vec_deox, vec_adic, total)],
+                100,
+                "bold",
+            )
+        )
+        return ft.DataTable(
+            columns=[
+                ft.DataColumn(ft.Text(t), numeric=i > 0)
+                for i, t in enumerate(
+                    ["Óxido", "Carry-over", "Desox.", "Adiciones", "Total", "% final"]
+                )
+            ],
+            rows=filas,
+            column_spacing=22,
+            data_row_min_height=32,
+            data_row_max_height=36,
+        )
+
+    def tabla_adiciones(nombres, kg, precios):
+        tope = max(kg.max(), 1e-9)
+        filas = [
             ft.Row(
                 [
-                    txt_target_b2,
-                    txt_min_mgo,
-                    txt_max_caf2,
-                    txt_min_liquid,
+                    ft.Text(nombres[i], width=120, no_wrap=True, tooltip=nombres[i]),
+                    ft.ProgressBar(
+                        value=float(kg[i] / tope),
+                        expand=True,
+                        bar_height=10,
+                        color="green300",
+                        bgcolor="white10",
+                    ),
+                    ft.Text(f"{kg[i]:.1f} kg", width=90, text_align="right", weight="bold"),
+                    ft.Text(
+                        f"${kg[i] * precios[i]:.2f}",
+                        width=80,
+                        text_align="right",
+                        color=TENUE,
+                    ),
+                ]
+            )
+            for i in np.argsort(-kg)
+            if kg[i] > 0.1
+        ]
+        return filas or [ft.Text("No hace falta agregar nada.")]
+
+    def mostrar(sol, nombres, precios, vec_carry, vec_deox, comps, ton, t_c, minimos):
+        vec_adic = comps @ sol.x
+        masa = (vec_carry + vec_deox + vec_adic).sum()
+        costo = float(sol.x @ precios)
+        b2 = f"{sol.pct['CaO'] / sol.pct['SiO2']:.2f}" if sol.pct["SiO2"] > 0 else "—"
+        urb = urbain_modified(sol.pct, [t_c])
+        visc = f"{urb.mu_Pa_s[0]:.3f} Pa·s" if urb else "—"
+        _, df, escala, sistema = fases.get_model(sol.modelo)
+
+        vista_resultados.controls = [
+            ft.ResponsiveRow(
+                [
+                    indicador(
+                        "Costo",
+                        f"${costo:.2f}",
+                        f"${costo / ton:.2f} por t de acero" if ton > 0 else "",
+                    ),
+                    indicador(
+                        "Masa de escoria",
+                        f"{masa:.0f} kg",
+                        f"{sol.x.sum():.0f} kg de materiales",
+                    ),
+                    indicador(
+                        "Líquido",
+                        f"{sol.liquido:.1f} %",
+                        minimos.get("liq", ""),
+                        "green300" if sol.liquido >= 90 else "orange300",
+                    ),
+                    indicador("Basicidad B2", b2, minimos.get("b2", "")),
+                    indicador("Viscosidad", visc, f"a {t_c:g} °C, sin contar sólidos"),
                 ],
-                wrap=True,
+                spacing=12,
+                run_spacing=12,
+                columns=12,
+            ),
+            ft.ResponsiveRow(
+                [
+                    ft.Column(
+                        [
+                            tarjeta(
+                                "Qué agregar",
+                                tabla_adiciones(nombres, sol.x, precios)
+                                + [subtitulo(f"Estrategia: {sol.estrategia}")],
+                                color="green200",
+                            ),
+                            tarjeta(
+                                "Balance por óxido (kg)",
+                                [
+                                    ft.Row(
+                                        [tabla_balance(vec_carry, vec_deox, vec_adic)],
+                                        scroll=ft.ScrollMode.AUTO,
+                                    )
+                                ],
+                            ),
+                        ],
+                        spacing=16,
+                        col={"xs": 12, "lg": 6},
+                    ),
+                    tarjeta(
+                        f"Diagrama de fracción líquida ({sistema})",
+                        [
+                            ft.Image(
+                                src=graficar_ternario(df, escala, sol.pct),
+                                fit="contain",
+                                height=430,
+                            ),
+                            subtitulo("El punto verde es la escoria calculada."),
+                        ],
+                        col={"xs": 12, "lg": 6},
+                    ),
+                ],
+                spacing=16,
+                run_spacing=16,
             ),
         ]
-    )
+        estado["calculado"] = True
 
-    col_targets_exact = ft.Column(
-        [
-            ft.Text("Objetivo Exacto (Química):", size=12, color="green200"),
-            ft.Row(list(inputs_target.values()), wrap=True),
-        ],
+    # --- Cálculo -------------------------------------------------------------
+    def calcular(e=None):
+        for c in marcados:
+            c.border_color = BORDE
+        marcados.clear()
+        avisar("Calculando...", "info")
+        page.update()
+        try:
+            pct_carry = np.array([leer(carry[ox]) for ox in OXIDES])
+            if pct_carry.sum() > 100.5:
+                raise CampoInvalido(
+                    f"El carry-over suma {pct_carry.sum():.1f}% (más de 100%)",
+                    carry[OXIDES[int(pct_carry.argmax())]],
+                    0,
+                )
+            vec_carry = pct_carry * leer(carry_kg) / 100.0
+            ton = leer(acero)
+            vec_deox = desoxidacion(
+                kg_acero=ton * 1000,
+                ppm_O=leer(ox_disuelto),
+                carry_kg=vec_carry,
+                kg_Al=leer(al_kg),
+                kg_Si=leer(fesi_kg) * leer(fesi_ley) / 100.0,
+                kg_Mn=leer(femn_kg) * leer(femn_ley) / 100.0,
+                gamma=leer_fraccion(gamma),
+                f_cap=leer_fraccion(captura),
+            )
+            base = vec_carry + vec_deox
+            t_c, masa = leer(temp), leer(min_masa)
+
+            if not filas_material:
+                raise CampoInvalido("Agrega al menos un material", None, 1)
+            nombres, quimicas, precios = zip(*[f.datos() for f in filas_material])
+            comps = np.array(quimicas).T / 100.0
+            precios = np.array(precios)
+
+            if modo.value == "exact":
+                minimos = {}
+                sol = optimizar_exacto(
+                    fases,
+                    base,
+                    comps,
+                    precios,
+                    [leer(objetivo[ox]) for ox in OXIDES],
+                    masa,
+                    por_costo.value,
+                )
+            else:
+                b2, liq = leer(min_b2), leer(min_liq)
+                minimos = {"b2": f"pediste {b2:g} o más", "liq": f"pediste {liq:g}% o más"}
+                sol = optimizar_restricciones(
+                    fases,
+                    base,
+                    comps,
+                    precios,
+                    b2=b2,
+                    mgo=leer(min_mgo),
+                    caf2_max=leer(max_caf2),
+                    masa=masa,
+                    liq_min=liq,
+                    por_costo=por_costo.value,
+                )
+            mostrar(sol, nombres, precios, vec_carry, vec_deox, comps, ton, t_c, minimos)
+            avisar(None)
+            ir_a(2)
+        except CampoInvalido as ex:
+            vaciar_resultados("Corrige el dato marcado y vuelve a calcular.")
+            if ex.campo is not None:
+                ex.campo.border_color = "red400"
+                marcados.append(ex.campo)
+            avisar(str(ex), "error")
+            ir_a(ex.pestaña)
+        except Exception as ex:
+            vaciar_resultados("No hay resultados para estos datos.")
+            avisar(str(ex), "error")
+            page.update()
+
+    # --- Encabezado, avisos y pestañas ---------------------------------------
+    TIPOS = {
+        "info": (ft.Icons.HOURGLASS_EMPTY, ACENTO),
+        "aviso": (ft.Icons.INFO_OUTLINE, "orange200"),
+        "error": (ft.Icons.ERROR_OUTLINE, "red300"),
+    }
+    icono_aviso = ft.Icon(ft.Icons.INFO_OUTLINE)
+    texto_aviso = ft.Text(expand=True, selectable=True)
+    caja_aviso = ft.Container(
+        ft.Row([icono_aviso, texto_aviso]),
+        bgcolor=FONDO_TARJETA,
+        padding=12,
+        border_radius=10,
         visible=False,
     )
 
-    def toggle_mode(e):
-        is_exact = mode_selector.value == "exact"
-        col_constraints.visible = not is_exact
-        col_targets_exact.visible = is_exact
-        col_constraints.update()
-        col_targets_exact.update()
+    def avisar(mensaje, tipo="info"):
+        caja_aviso.visible = mensaje is not None
+        if mensaje:
+            icono_aviso.icon, color = TIPOS[tipo]
+            icono_aviso.color = texto_aviso.color = color
+            texto_aviso.value = mensaje
 
-    mode_selector = ft.RadioGroup(
-        content=ft.Row(
-            [
-                ft.Radio(value="constraints", label="Restricciones (B2, MgO)"),
-                ft.Radio(value="exact", label="Objetivo Exacto"),
-            ]
-        ),
-        value="constraints",
-        on_change=toggle_mode,
-    )
+    vistas = [vista_proceso, vista_materiales, vista_resultados]
+    cuerpo = ft.Container(expand=True)
+    pestañas = ft.Row(spacing=8)
 
-    content_process = ft.Column(
-        [
-            ft.Container(
-                content=ft.Column(
-                    [
-                        ft.Text(
-                            "1. Desoxidación & Inclusiones (Realista)",
-                            weight="bold",
-                            color="blue200",
-                        ),
-                        ft.Row([txt_steel_mass, txt_O_ppm, txt_gamma, txt_fcap]),
-                        ft.Row(
-                            [
-                                txt_Al_add,
-                                ft.VerticalDivider(),
-                                txt_FeSi_add,
-                                txt_FeSi_grade,
-                                ft.VerticalDivider(),
-                                txt_FeMn_add,
-                                txt_FeMn_grade,
-                            ]
-                        ),
-                        ft.Text(
-                            "Nota: Considera O disuelto + O reducible del Carry-Over (Gamma). Prioridad: Al > Si > Mn",
-                            size=11,
-                            italic=True,
-                            color="grey",
-                        ),
-                    ]
+    def ir_a(i):
+        cuerpo.content = vistas[i]
+        pestañas.controls = [
+            ft.TextButton(
+                nombre,
+                on_click=lambda e, j=j: ir_a(j),
+                style=ft.ButtonStyle(
+                    color="white" if j == i else TENUE,
+                    bgcolor="blue900" if j == i else None,
+                    padding=16,
                 ),
-                padding=15,
-                border=ft.Border.all(1, "white12"),
-                border_radius=8,
-            ),
-            ft.Container(
-                content=ft.Column(
-                    [
-                        ft.Text(
-                            "2. Escoria Carry-Over", weight="bold", color="orange200"
-                        ),
-                        ft.Row([txt_carry_mass]),
-                        ft.Row(list(inputs_carry.values()), wrap=True),
-                    ]
-                ),
-                padding=15,
-                border=ft.Border.all(1, "white12"),
-                border_radius=8,
-            ),
-            ft.Container(
-                content=ft.Column(
-                    [
-                        ft.Text(
-                            "3. Targets / Estrategia", weight="bold", color="green200"
-                        ),
-                        mode_selector,
-                        ft.Divider(),
-                        ft.Row([txt_min_mass, txt_temp]),  # Siempre visible
-                        col_constraints,
-                        col_targets_exact,
-                    ]
-                ),
-                padding=15,
-                border=ft.Border.all(1, "white12"),
-                border_radius=8,
-            ),
-        ],
-        scroll=ft.ScrollMode.AUTO,
-    )
-
-    # --- PESTAÑA 2: MATERIALES (CORREGIDA) ---
-    col_materials = ft.Column(scroll=ft.ScrollMode.ALWAYS, height=450)
-    switch_cost = ft.Switch(label="Minimizar Costo", value=False)
-
-    # CLASE MATERIALROW CORREGIDA (ÚNICA DEFINICIÓN)
-    class MaterialRow(ft.Container):
-        def __init__(self, remove_func, index, defaults=None, price=0.1, name=None):
-            super().__init__()
-            self.remove_func = remove_func
-            self.height = 60  # Altura fija para evitar el cuadro "larguísimo"
-
-            style = {
-                "height": 40,
-                "text_size": 12,
-                "content_padding": 10,
-                "filled": False,
-                "border_color": "white38",
-            }  # ESTILO TRANSPARENTE
-
-            default_name = name if name else f"Mat {index+1}"
-            self.txt_name = ft.TextField(
-                value=default_name, width=100, label="Nombre", **style
             )
-            self.txt_price = ft.TextField(
-                value=str(price),
-                label="$/kg",
-                width=70,
-                **style,
-                on_blur=sanitize_input,
-            )
-
-            self.inputs = {}
-            chem = defaults if defaults else {}
-
-            row_ctrls = [self.txt_name, self.txt_price]
-            for ox in oxides:
-                val = str(chem.get(ox, 0.0))
-                tf = ft.TextField(
-                    value=val,
-                    label=ox,
-                    width=65,
-                    **style,
-                    on_change=lambda e: self.update_total(),
-                    on_blur=sanitize_input,
-                )
-                self.inputs[ox] = tf
-                row_ctrls.append(tf)
-
-            self.txt_total = ft.Text("Total: 0%", size=12, color="white")
-            row_ctrls.append(ft.Container(self.txt_total, padding=10))
-
-            # Botón eliminar con ft.Icons (Validado)
-            btn_del = ft.IconButton(
-                icon=ft.Icons.DELETE_OUTLINE,
-                icon_color="red400",
-                tooltip="Eliminar Material",
-                on_click=lambda _: self.remove_func(self),
-            )
-            row_ctrls.append(btn_del)
-
-            self.content = ft.Row(
-                row_ctrls,
-                spacing=5,
-                alignment=ft.MainAxisAlignment.START,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            )
-            self.update_total(initial=True)  # Calc initial total
-
-        def update_total(self, initial=False):
-            try:
-                total = sum(parse_num(self.inputs[ox].value) for ox in oxides)
-                self.txt_total.value = f"Total: {total:.1f}%"
-                self.txt_total.color = "red" if total > 100.1 else "green"
-                if not initial:
-                    self.txt_total.update()
-            except:
-                self.txt_total.value = "Error"
-                if not initial:
-                    self.txt_total.update()
-
-        def get_data(self):
-            nombre = self.txt_name.value
-            chem = np.array(
-                [parse_num(self.inputs[ox].value, f"{nombre} {ox}") for ox in oxides]
-            )
-            if chem.sum() > 100.5:
-                raise ValueError(f"{nombre} suma {chem.sum():.1f}% (> 100%)")
-            return {
-                "name": nombre,
-                "chem": chem,
-                "price": parse_num(self.txt_price.value, f"{nombre} $/kg"),
-            }
-
-    def add_material(e=None, defaults=None, price=0.1, name=None):
-        def remove_material(row_instance):
-            try:
-                if row_instance in material_rows:
-                    material_rows.remove(row_instance)
-                if row_instance in col_materials.controls:
-                    col_materials.controls.remove(row_instance)
-                page.update()
-            except Exception as e:
-                print(f"Error removing row: {e}")
-
-        row = MaterialRow(
-            remove_material,
-            len(material_rows),
-            defaults,
-            price,
-            name,
-        )
-        material_rows.append(row)
-        col_materials.controls.append(row)
+            for j, nombre in enumerate(["Proceso", "Materiales", "Resultados"])
+        ]
         page.update()
 
-    btn_add = ft.FilledButton(
-        "Agregar Material", icon="add", on_click=lambda _: add_material()
-    )
-    add_material(defaults={"CaO": 92}, price=0.12, name="Cal Viva")
-    add_material(defaults={"CaO": 55, "MgO": 35}, price=0.15, name="Dolomita")
-    add_material(defaults={"CaF2": 85, "SiO2": 10}, price=0.25, name="Espato")
+    def actualizar_sumas():
+        pintar_suma(suma_carry, carry.values())
+        pintar_suma(suma_objetivo, objetivo.values())
+        for fila in filas_material:
+            fila.pintar()
 
-    content_materials = ft.Container(
-        content=ft.Column(
+    for nombre, precio, quimica in MATERIALES_INICIALES:
+        agregar_material(nombre, precio, quimica)
+    actualizar_sumas()
+    vaciar_resultados("Presiona CALCULAR para ver los resultados.")
+
+    page.add(
+        ft.Column(
             [
                 ft.Row(
                     [
-                        ft.Text("Lista de Materiales", size=16, weight="bold"),
-                        switch_cost,
+                        ft.Text("Balance de Escoria", size=22, weight="bold"),
+                        pestañas,
+                        ft.FilledButton(
+                            "CALCULAR", icon=ft.Icons.CALCULATE, on_click=calcular
+                        ),
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
-                ft.Container(
-                    content=col_materials,
-                    border=ft.Border.all(1, "white10"),
-                    border_radius=5,
-                    padding=5,
-                    bgcolor="black12",
-                ),
-                ft.Row([btn_add], alignment=ft.MainAxisAlignment.END),
-            ]
+                caja_aviso,
+                cuerpo,
+            ],
+            expand=True,
+            spacing=14,
         )
     )
-
-    # --- PESTAÑA 3: RESULTADOS ---
-    txt_status = ft.Text("Esperando...", expand=True, text_align="right")
-    results_col = ft.Column()
-    img_plot = ft.Image(src="", width=500, height=450, fit="contain")
-
-    def solve(e):
-        txt_status.value = "Calculando..."
-        page.update()
-        try:
-            def num(campo):
-                return parse_num(campo.value, campo.label)
-
-            # 1. Carry-over y desoxidación
-            pct_carry = np.array([num(inputs_carry[ox]) for ox in oxides])
-            if pct_carry.sum() > 100.5:
-                raise ValueError(f"El carry-over suma {pct_carry.sum():.1f}% (> 100%)")
-            vec_carry = pct_carry * num(txt_carry_mass) / 100.0
-            gamma, f_cap = num(txt_gamma), num(txt_fcap)
-            if gamma > 1 or f_cap > 1:
-                raise ValueError("Gamma y Efic. Captura van de 0 a 1")
-            vec_deox = desoxidacion(
-                kg_acero=num(txt_steel_mass) * 1000,
-                ppm_O=num(txt_O_ppm),
-                carry_kg=vec_carry,
-                kg_Al=num(txt_Al_add),
-                kg_Si=num(txt_FeSi_add) * num(txt_FeSi_grade) / 100.0,
-                kg_Mn=num(txt_FeMn_add) * num(txt_FeMn_grade) / 100.0,
-                gamma=gamma,
-                f_cap=f_cap,
-            )
-            base_optim = vec_carry + vec_deox
-
-            # 2. Materiales
-            mats = [r.get_data() for r in material_rows]
-            if not mats:
-                raise ValueError("Sin materiales")
-            comps = np.array([m["chem"] for m in mats]).T / 100.0
-            costs = np.array([m["price"] for m in mats])
-
-            # 3. Optimización
-            if mode_selector.value == "exact":
-                sol = optimizar_exacto(
-                    phase_model,
-                    base_optim,
-                    comps,
-                    costs,
-                    [num(inputs_target[ox]) for ox in oxides],
-                    num(txt_min_mass),
-                    switch_cost.value,
-                )
-            else:
-                sol = optimizar_restricciones(
-                    phase_model,
-                    base_optim,
-                    comps,
-                    costs,
-                    b2=num(txt_target_b2),
-                    mgo=num(txt_min_mgo),
-                    caf2_max=num(txt_max_caf2),
-                    masa=num(txt_min_mass),
-                    liq_min=num(txt_min_liquid),
-                    por_costo=switch_cost.value,
-                )
-            d_fin, liq, strategy_used = sol.pct, sol.liquido, sol.estrategia
-            final_kg = base_optim + comps @ sol.x
-            _, df_ternary, ternary_max, sys_name = phase_model.get_model(sol.modelo)
-
-            # Propiedades (Urbain)
-            visc = 0.0
-            urb = urbain_modified(d_fin, [num(txt_temp)])
-            if urb:
-                visc = urb.mu_Pa_s[0]
-
-            # Graficar
-            plt.figure(figsize=(5, 4.5))
-
-            if df_ternary is not None:
-                si, al, z = (
-                    df_ternary.iloc[:, 1],
-                    df_ternary.iloc[:, 0],
-                    df_ternary.iloc[:, 2],
-                )
-                plt.tricontourf(
-                    0.5 * (2 * si + al) / ternary_max,
-                    (np.sqrt(3) / 2) * al / ternary_max,
-                    z,
-                    levels=15,
-                    cmap="inferno",
-                )
-                cbar = plt.colorbar()
-                cbar.set_label("Fracción Líquida", color="white")
-                cbar.ax.tick_params(colors="white")
-
-            # Triángulo
-            plt.plot([0, 1, 0.5, 0], [0, 0, np.sqrt(3) / 2, 0], "w-")
-            plt.text(-0.05, -0.05, "CaO", color="white")
-            plt.text(1.02, -0.05, "SiO2", color="white")
-            plt.text(0.48, 0.9, "Al2O3", color="white")
-
-            # Punto Calculado (Normalizado a ternary_max)
-            ternary_sum = d_fin["CaO"] + d_fin["SiO2"] + d_fin["Al2O3"]
-            if ternary_sum > 0:
-                # Escalar componentes para que sumen ternary_max (90)
-                # Esto asegura que el punto caiga dentro del triángulo si la suma real varía ligeramente
-                ratio = ternary_max / ternary_sum
-                f_si = d_fin["SiO2"] * ratio
-                f_al = d_fin["Al2O3"] * ratio
-
-                px = 0.5 * (2 * f_si + f_al) / ternary_max
-                py = (np.sqrt(3) / 2) * f_al / ternary_max
-
-                plt.plot(
-                    px,
-                    py,
-                    "o",
-                    color="lime",
-                    markeredgecolor="black",
-                    markersize=12,
-                )
-
-            plt.axis("off")
-            plt.title(f"{sys_name} (Escala {ternary_max:.0f})", color="white")
-            buf = io.BytesIO()
-            plt.savefig(buf, format="png", transparent=True)
-            plt.close()
-            buf.seek(0)
-            img_plot.src = (
-                f"data:image/png;base64,{base64.b64encode(buf.read()).decode('utf-8')}"
-            )
-            img_plot.visible = True
-            img_plot.update()
-
-            # Tablas
-            rows_mat = [
-                ft.DataRow(
-                    [
-                        ft.DataCell(ft.Text(mats[i]["name"])),
-                        ft.DataCell(ft.Text(f"{x:.1f}")),
-                    ]
-                )
-                for i, x in enumerate(sol.x)
-                if x > 0.1
-            ]
-            rows_chem = [
-                ft.DataRow(
-                    [ft.DataCell(ft.Text(ox)), ft.DataCell(ft.Text(f"{d_fin[ox]:.1f}"))]
-                )
-                for ox in oxides
-            ]
-
-            results_col.controls = [
-                ft.Row(
-                    [
-                        ft.Container(
-                            ft.Column(
-                                [
-                                    ft.Text("Viscosidad", size=10),
-                                    ft.Text(f"{visc:.3f} Pa·s", size=20, color="cyan"),
-                                ]
-                            ),
-                            bgcolor="black45",
-                            padding=10,
-                            border_radius=5,
-                        ),
-                        ft.Container(
-                            ft.Column(
-                                [
-                                    ft.Text("% Líquido", size=10),
-                                    ft.Text(
-                                        f"{liq:.1f} %",
-                                        size=20,
-                                        color="green" if liq > 90 else "orange",
-                                    ),
-                                ]
-                            ),
-                            bgcolor="black45",
-                            padding=10,
-                            border_radius=5,
-                        ),
-                        ft.Container(
-                            ft.Column(
-                                [
-                                    ft.Text("Masa Total", size=10),
-                                    ft.Text(
-                                        f"{np.sum(final_kg):.0f} kg",
-                                        size=20,
-                                        color="white",
-                                    ),
-                                ]
-                            ),
-                            bgcolor="black45",
-                            padding=10,
-                            border_radius=5,
-                        ),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                ),
-                ft.Row(
-                    [
-                        ft.DataTable(
-                            columns=[
-                                ft.DataColumn(ft.Text("Mat")),
-                                ft.DataColumn(ft.Text("Kg")),
-                            ],
-                            rows=rows_mat,
-                        ),
-                        ft.DataTable(
-                            columns=[
-                                ft.DataColumn(ft.Text("Ox")),
-                                ft.DataColumn(ft.Text("%")),
-                            ],
-                            rows=rows_chem,
-                        ),
-                    ],
-                    alignment=ft.MainAxisAlignment.SPACE_EVENLY,
-                ),
-                ft.Container(
-                    ft.Text(
-                        f"Estrategia: {strategy_used}",
-                        size=12,
-                        color="green" if "Economy" in strategy_used else "orange",
-                    ),
-                    alignment=ft.Alignment(0, 0),
-                    padding=10,
-                ),
-            ]
-
-            # --- UPDATE DETAILED BALANCE (STRICT SEPARATION) ---
-            vec_adds = np.dot(comps, sol.x)
-
-            # Recalculate final_kg explicitly to match the columns
-            final_kg_breakdown = vec_carry + vec_deox + vec_adds
-
-            # Recalculate percentages based on this strict sum
-            final_pct_breakdown = np.zeros_like(final_kg_breakdown)
-            total_mass_check = np.sum(final_kg_breakdown)
-            if total_mass_check > 0:
-                final_pct_breakdown = final_kg_breakdown / total_mass_check * 100
-
-            rows_det = []
-            for i, ox in enumerate(oxides):
-                rows_det.append(
-                    ft.DataRow(
-                        [
-                            ft.DataCell(ft.Text(ox)),
-                            ft.DataCell(
-                                ft.Text(f"{vec_carry[i]:.1f}", color="grey400")
-                            ),
-                            ft.DataCell(
-                                ft.Text(
-                                    f"{vec_deox[i]:.1f}",
-                                    color=(
-                                        "blue200"
-                                        if vec_deox[i] >= 0
-                                        else "red200"
-                                    ),
-                                )
-                            ),
-                            ft.DataCell(
-                                ft.Text(f"{vec_adds[i]:.1f}", color="green200")
-                            ),
-                            ft.DataCell(
-                                ft.Text(f"{final_kg_breakdown[i]:.1f}", weight="bold")
-                            ),
-                            ft.DataCell(
-                                ft.Text(
-                                    f"{final_pct_breakdown[i]:.1f}%",
-                                    color="cyan200",
-                                )
-                            ),
-                        ]
-                    )
-                )
-            dt_detailed.rows = rows_det
-
-            tot_carry = np.sum(vec_carry)
-            tot_deox = np.sum(vec_deox)
-            tot_adds = np.sum(vec_adds)
-            txt_summary_det.value = f"TOTALES -> Carry: {tot_carry:.0f} kg | Deox: {tot_deox:.0f} kg | Adiciones: {tot_adds:.0f} kg"
-
-            txt_status.value = f"Éxito. Costo: ${sum(sol.x*costs):.2f}"
-            txt_status.color = "green"
-            page.update()
-
-        except Exception as ex:
-            # No dejar en pantalla resultados de un cálculo anterior
-            results_col.controls = []
-            img_plot.visible = False
-            dt_detailed.rows = []
-            txt_summary_det.value = "Sin resultados"
-            txt_status.value = f"Error: {ex}"
-            txt_status.color = "red"
-            page.update()
-
-    btn_calc = ft.FilledButton("CALCULAR", icon="rocket_launch", on_click=solve)
-    content_results = ft.Column(
-        [
-            ft.Row([btn_calc, txt_status], alignment="spaceBetween"),
-            ft.Divider(),
-            ft.Row(
-                [results_col, img_plot], alignment="center", vertical_alignment="start"
-            ),
-        ],
-        scroll=ft.ScrollMode.AUTO,
-    )
-
-    # --- PESTAÑA 4: DETALLE ---
-    dt_detailed = ft.DataTable(
-        columns=[
-            ft.DataColumn(ft.Text("Oxido")),
-            ft.DataColumn(ft.Text("Carry (kg)")),
-            ft.DataColumn(ft.Text("Deox (kg)")),
-            ft.DataColumn(ft.Text("Adds (kg)")),
-            ft.DataColumn(ft.Text("TOTAL (kg)")),
-            ft.DataColumn(ft.Text("% Final")),
-        ],
-        border=ft.Border.all(1, "white10"),
-        vertical_lines=ft.Border.all(1, "white10"),
-        heading_row_color="black45",
-    )
-    txt_summary_det = ft.Text("Esperando cálculo...", size=16, weight="bold")
-
-    content_detailed = ft.Column(
-        [
-            ft.Text("Anatomía de la Escoria", size=20, weight="bold"),
-            ft.Container(
-                dt_detailed,
-                border=ft.Border.all(1, "white12"),
-                border_radius=10,
-            ),
-            ft.Divider(),
-            ft.Container(
-                txt_summary_det, bgcolor="black45", padding=10, border_radius=5
-            ),
-        ],
-        scroll=ft.ScrollMode.AUTO,
-    )
-
-    # --- TABS CONTROL ---
-    body = ft.Container(content=content_process, expand=True)
-
-    def change_tab(idx):
-        body.content = [
-            content_process,
-            content_materials,
-            content_results,
-            content_detailed,
-        ][idx]
-        for i, btn in enumerate(tabs_bar.controls):
-            btn.style.bgcolor = "blue900" if i == idx else None
-            btn.style.color = "blue200" if i == idx else ft.Colors.WHITE
-            btn.update()
-        body.update()
-
-    tabs_bar = ft.Row(
-        [
-            ft.OutlinedButton(
-                "1. Proceso",
-                on_click=lambda _: change_tab(0),
-                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=0)),
-            ),
-            ft.OutlinedButton(
-                "2. Carga",
-                on_click=lambda _: change_tab(1),
-                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=0)),
-            ),
-            ft.OutlinedButton(
-                "3. Resultados",
-                on_click=lambda _: change_tab(2),
-                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=0)),
-            ),
-            ft.OutlinedButton(
-                "4. Balance Detallado",
-                on_click=lambda _: change_tab(3),
-                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=0)),
-            ),
-        ],
-        spacing=0,
-    )
-
-    # Init Tab 1 Active Style
-    tabs_bar.controls[0].style.bgcolor = "blue900"
-    tabs_bar.controls[0].style.color = "blue200"
-
-    page.add(ft.Column([tabs_bar, ft.Divider(height=1), body], expand=True))
+    ir_a(0)
 
 
 if __name__ == "__main__":

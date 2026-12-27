@@ -70,6 +70,13 @@ def test_error_dice_restriccion_incompatible():
         resolver(mgo=45)
 
 
+def test_error_sin_fuente_de_caf2():
+    with pytest.raises(ValueError, match="no alcanzan 3% de CaF2"):
+        m.optimizar_restricciones(
+            FASES, base(), COMPS[:, :2], COSTOS[:2], 2, 8, 5, 1500, 60, False
+        )
+
+
 @pytest.mark.parametrize("por_costo", [False, True])
 def test_optimo_contra_malla(por_costo):
     """Con líquido activo, ningún punto de una malla fina mejora al solver."""

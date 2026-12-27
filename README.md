@@ -17,26 +17,25 @@ python balance_escoria_final.py
 
 ## Cómo se usa
 
-1. **Proceso.** Captura los datos del acero, la desoxidación, el carry-over y lo que quieres lograr.
-2. **Carga.** Pon tus materiales con su análisis (%) y precio. Con "Minimizar Costo" busca la mezcla más barata; sin él, la de menos kg.
-3. **Resultados.** Presiona **CALCULAR**.
-4. **Balance Detallado.** Muestra de dónde sale cada óxido: carry-over, desoxidación o adiciones.
+1. **Proceso.** Captura los datos del acero, la desoxidación, el carry-over y la escoria que quieres. Con "Minimizar costo" busca la mezcla más barata; apagado, la de menos kg.
+2. **Materiales.** Pon tus materiales con su análisis (%) y precio.
+3. Presiona **CALCULAR** (o Enter en cualquier campo) para ver **Resultados**: qué agregar, costo, el punto en el diagrama y de dónde sale cada óxido (carry-over, desoxidación o adiciones).
 
-Se puede escribir con punto o coma decimal (`9.5` o `9,5`).
+Se puede escribir con punto o coma decimal (`9.5` o `9,5`). Si un dato está mal, el programa te lleva al campo y lo marca en rojo. Si cambias algo después de calcular, te avisa que los resultados ya no corresponden.
 
 ### Dos formas de pedir la escoria
 
 | Modo | Qué hace |
 |---|---|
 | **Restricciones** | Cumple B2, MgO, % líquido y masa mínimos, y CaF2 máximo, con la menor adición o costo |
-| **Objetivo Exacto** | Se acerca lo más posible a la composición que escribas e indica cuánto se desvió |
+| **Objetivo exacto** | Se acerca lo más posible a la composición que escribas e indica cuánto se desvió |
 
 En Restricciones primero intenta sin fluorita (hasta 0.5 % de CaF2). Si no alcanza, usa de 3 % hasta tu máximo, con tope de 8 %.
 
 ### Parámetros que hay que calibrar
 
 - **Gamma (0 a 1):** fracción del FeO y MnO del carry-over que se reduce.
-- **Efic. Captura (0 a 1):** fracción de los productos de desoxidación que llega a la escoria.
+- **Captura (0 a 1):** fracción de los productos de desoxidación que llega a la escoria.
 
 ### Si dice "Sin solución"
 
@@ -44,7 +43,8 @@ El mensaje explica la causa:
 
 - **"el líquido llega a ~47% y pides 60%":** con esos materiales no se puede más. Baja la meta, baja la masa mínima o agrega otro material, por ejemplo una fuente de alúmina.
 - **"relaja MgO >= ...":** esa restricción choca con las demás.
-- **"No hay diagrama para CaF2 entre 0.5% y 3%":** sube Max %CaF2 a 3 % o más.
+- **"No hay diagrama para CaF2 entre 0.5% y 3%":** sube "% CaF2 máx" a 3 % o más.
+- **"tus materiales no alcanzan 3% de CaF2":** agrega espato u otra fuente de CaF2.
 
 ## Cómo calcula
 
