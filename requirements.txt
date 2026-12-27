@@ -1,0 +1,5 @@
+flet>=0.80.5
+matplotlib
+numpy
+pandas
+scipy
